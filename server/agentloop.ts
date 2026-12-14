@@ -42,6 +42,9 @@ export type LoopHooks = {
   onCompact?: (before: number, after: number, summary: string) => void;
 };
 
+/** What `guard` says about one tool call (loophooks.ts `GuardAnswer`). */
+export type GuardResult = { block?: string; input?: Record<string, unknown>; stop?: string } | null;
+
 export type LoopOptions = LoopHooks & {
   /** OpenAI-compatible base (…/v1 or the host; chatUrl adds the rest). */
   baseUrl: string;
@@ -66,12 +69,14 @@ export type LoopOptions = LoopHooks & {
   /** More fields of every request body (OpenRouter: `usage: {include: true}` for the cost). */
   extraBody?: Record<string, unknown>;
   /** Before each tool call (`tool`: the name Claude Code would see, Bash or mcp__server__tool): `block` refuses it with
-   *  that text, `input` runs it with other arguments (loophooks.ts: the person's PreToolUse hooks, Bot levels). */
-  guard?: (tool: string, input: Record<string, unknown>) => Promise<{ block?: string; input?: Record<string, unknown> } | null>;
+   *  that text, `input` runs it with other arguments, `stop` ends the turn after it (loophooks.ts: the person's
+   *  PreToolUse hooks, Bot levels). */
+  guard?: (tool: string, input: Record<string, unknown>) => Promise<GuardResult>;
   fetch?: typeof fetch;
 };
 
-export type LoopResult = { lastText: string; steps: number; stopped: 'end' | 'max_steps' | 'aborted'; sessionId: string };
+/** `stopped: 'hook'`: a PreToolUse hook answered `"continue": false`; `stopReason` is its text. */
+export type LoopResult = { lastText: string; steps: number; stopped: 'end' | 'max_steps' | 'aborted' | 'hook'; stopReason?: string; sessionId: string };
 
 /** An API answered with an error status: the runner maps 402/429 and quota texts to a limit. */
 export class LoopHttpError extends Error {
@@ -589,6 +594,9 @@ export async function runLoop(o: LoopOptions, message: string, sessionId: string
       o.onText?.(text);
     }
     if (!toolCalls.length) return { lastText, steps: step + 1, stopped: 'end', sessionId: s.id };
+    // A hook's "continue": false: the call it came with still runs, the calls after it in this answer do not, and the
+    // turn ends once each call has its result (the API needs one per call).
+    let hookStop: string | null = null;
     for (const c of toolCalls) {
       let args: Record<string, unknown> = {};
       let result: ToolResult;
@@ -600,9 +608,12 @@ export async function runLoop(o: LoopOptions, message: string, sessionId: string
         o.onTool?.(c.id, display, args);
         const stopped = { text: 'Stopped by the person.', isError: true };
         const known = builtinNames.has(name) || ext.has(name);
-        const g = known && o.guard && !o.signal?.aborted ? await o.guard(display, args) : null;
+        const ended: boolean = hookStop !== null;
+        const g: GuardResult = known && o.guard && !o.signal?.aborted && !ended ? await o.guard(display, args) : null;
         if (g?.input) args = g.input;
+        if (g?.stop) hookStop = g.stop;
         if (o.signal?.aborted) result = stopped;
+        else if (ended) result = { text: 'Not run: a hook ended the turn before this call.', isError: true };
         else if (g?.block) result = { text: g.block, isError: true };
         else if (builtinNames.has(name)) result = await runBuiltin(name, args, { cwd: o.cwd, env: o.env, signal: o.signal });
         else if (ext.has(name)) result = await orAbort(ext.get(name)!.call(args), o.signal, stopped);
@@ -615,6 +626,12 @@ export async function runLoop(o: LoopOptions, message: string, sessionId: string
       s.messages.push({ role: 'tool', tool_call_id: c.id, content: cut(result.isError ? `Error: ${result.text}` : result.text) });
       used += Math.ceil(Math.min(result.text.length, OUT_MAX) / 4);
       save();
+    }
+    if (hookStop !== null) {
+      // The reason stays in the session, so the model knows why the turn ended when the next one starts.
+      s.messages.push({ role: 'user', content: `[Taskdesk: a hook ended the turn here: ${hookStop}]` });
+      save();
+      return { lastText, steps: step + 1, stopped: 'hook', stopReason: hookStop, sessionId: s.id };
     }
   }
   return { lastText, steps: max, stopped: 'max_steps', sessionId: s.id };

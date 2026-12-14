@@ -269,6 +269,48 @@ test('guard: a PreToolUse hook that exits 2 refuses the call; the Bot level is c
   assert.equal(results[1], 'two');
 });
 
+test('guard: a hook that asks or defers refuses the call; "continue": false lets it run and ends the turn', async () => {
+  const work = fs.mkdtempSync(path.join(dir, 'decide-'));
+  // Hooks that answer with fixed JSON on stdout and exit 0.
+  const answer = (matcher: string, j: unknown) => ({ matcher, command: `echo '${JSON.stringify(j)}'`, timeoutMs: 10_000, source: 'test' });
+  const hooks = [
+    answer('Write', { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'ask', permissionDecisionReason: 'writes need a look' } }),
+    answer('Edit', { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'defer' } }),
+    answer('Bash', { continue: false, stopReason: 'Budget spent' }),
+  ];
+  const env = process.env as Record<string, string>;
+  const g = loopGuard({ cwd: work, env, sessionId: 'loop-d', hooks });
+  assert.match((await g('Write', { file_path: 'a', content: 'x' }))!.block!, /person's OK first \(a hook asked: writes need a look\)/);
+  assert.match((await g('Edit', { file_path: 'a' }))!.block!, /\(a hook asked\)\. Nobody can answer/);
+  assert.deepEqual(await g('Bash', { command: 'ls' }), { stop: 'Budget spent' });
+  assert.equal(await g('Read', { file_path: 'a' }), null);
+  // A refusal and a stop together: refused, and the turn still ends. The stop goes along with a rewrite too.
+  const both = loopGuard({ cwd: work, env, sessionId: 'loop-d', hooks: [answer('Bash', { continue: false, hookSpecificOutput: { permissionDecision: 'deny', permissionDecisionReason: 'no' } })] });
+  assert.deepEqual(await both('Bash', { command: 'ls' }), { block: 'no', stop: 'Stopped by a hook.' });
+  const rewritten = loopGuard({ cwd: work, env, sessionId: 'loop-d', hooks: [hooks[2]], rewrite: () => ({ command: 'echo slot' }) });
+  assert.deepEqual(await rewritten('Bash', { command: 'ls' }), { input: { command: 'echo slot' }, stop: 'Budget spent' });
+
+  // In a turn: the Write a hook asked about never happens; the Bash call with "continue": false runs, the call after it
+  // does not, and the turn ends without another model call. The reason stays in the session for the next turn.
+  const s = await fakeServer([{ calls: [
+    { name: 'Write', args: { file_path: path.join(work, 'asked.txt'), content: 'x' } },
+    { name: 'Bash', args: { command: 'echo ran' } },
+    { name: 'Bash', args: { command: `echo x > "${path.join(work, 'after.txt')}"` } },
+  ] }, { text: 'not asked' }]);
+  const results: string[] = [];
+  const r = await runLoop({ ...base(s.url, 'decide'), cwd: work, guard: g, onTool: (_i, _n, _a, res) => res && results.push(res.text) }, 'go', 'loop-d');
+  await s.close();
+  assert.equal(s.seen.length, 1);
+  assert.deepEqual({ stopped: r.stopped, stopReason: r.stopReason, steps: r.steps }, { stopped: 'hook', stopReason: 'Budget spent', steps: 1 });
+  assert.ok(!fs.existsSync(path.join(work, 'asked.txt')) && !fs.existsSync(path.join(work, 'after.txt')));
+  assert.match(results[0], /writes need a look/);
+  assert.equal(results[1], 'ran');
+  assert.match(results[2], /Not run: a hook ended the turn/);
+  const saved = loadSession(path.join(dir, 'decide.json'), 'loop-d').messages;
+  assert.deepEqual(saved.at(-1), { role: 'user', content: '[Taskdesk: a hook ended the turn here: Budget spent]' });
+  assert.equal(saved.filter((m) => m.role === 'tool').length, 3); // every call has its result
+});
+
 test('a tool output cut through an emoji still goes out as valid JSON', async () => {
   // 1 + 20,000 emoji is 40,001 UTF-16 units: the cut to 30,000 keeps the first 15,000, which ends in half an emoji.
   const s = await fakeServer([{ calls: [{ name: 'Bash', args: { command: `"${process.execPath}" -e "process.stdout.write('a' + '🎉'.repeat(20000))"` } }] }, { text: 'Seen.' }]);

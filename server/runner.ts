@@ -2783,6 +2783,7 @@ async function runLoopTurn(task: Task, run: Run, provider: Provider, message: st
     run.outcome.lastText = r.lastText;
     if (r.stopped === 'aborted' || run.abort.signal.aborted) run.outcome.aborted = !run.sendNow;
     else if (r.stopped === 'max_steps') addEvent(task.id, { kind: 'status', text: `Stopped after ${r.steps} model calls in one turn.` });
+    else if (r.stopped === 'hook') addEvent(task.id, { kind: 'status', text: `Stopped by a hook: ${r.stopReason}` });
   } catch (e) {
     if (run.abort.signal.aborted) {
       run.outcome.aborted = !run.sendNow;
